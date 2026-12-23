@@ -1,0 +1,45 @@
+name: Release tarinstall
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Validate version
+        run: |
+          VERSION=$(bash tarinstall --version)
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+
+      - name: Validate Bash syntax
+        run: bash -n tarinstall
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Prepare release assets
+        run: |
+          chmod +x tarinstall
+          sha256sum tarinstall > tarinstall.sha256
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            tarinstall \
+            tarinstall.sha256 \
+            --verify-tag \
+            --title "tarinstall $GITHUB_REF_NAME" \
+            --generate-notes
+
