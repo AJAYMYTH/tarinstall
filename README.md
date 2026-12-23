@@ -1,4 +1,13 @@
-# tarinstall
+<p align="center">
+  <img src="assets/logo.png" alt="tarinstall logo" width="150">
+</p>
+
+<h1 align="center">tarinstall</h1>
+
+<p align="center">
+  A lightweight multi-format application installer for Fedora Linux.
+</p>
+
 
 A lightweight, interactive multi-format application installer for Fedora Linux and KDE Plasma.
 
