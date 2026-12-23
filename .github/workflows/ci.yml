@@ -1,0 +1,15 @@
+name: CLI tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  isolated-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax
+        run: bash -n tarinstall
+      - name: Isolated regression tests
+        run: python3 -m unittest discover -s tests -v

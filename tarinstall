@@ -1,0 +1,654 @@
+#!/bin/bash
+# tarinstall 1.2.1 - Fedora/KDE multi-format installer.
+# Bash entry point; Python standard library handles structured archive and registry data.
+set -euo pipefail
+exec /usr/bin/python3 -I -c '
+import argparse, datetime, fcntl, hashlib, json, os, posixpath, re, secrets, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, zipfile
+from pathlib import Path, PurePosixPath
+
+VERSION = "1.2.1"
+BASE = Path("/opt/tarinstall")
+APPS = BASE / "apps"
+BIN = Path("/usr/local/bin")
+DESKTOP = Path("/usr/local/share/applications")
+SELF = BIN / "tarinstall"
+MAX_BYTES = 8 * 1024**3
+MAX_FILES = 100000
+SUFFIXES = (".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".txz", ".tbz2", ".tbz", ".tar", ".zip", ".appimage", ".rpm")
+ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+REL_RE = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{8}\Z")
+BAD_EXE = re.compile(r"crashpad|chrome_sandbox|chrome-sandbox|^install|^uninstall|^setup|^update|^updater|^lib", re.I)
+
+class Error(Exception): pass
+
+def fail(msg): raise Error(msg)
+
+def valid_id(s):
+    if not ID_RE.fullmatch(s) or s in ("tarinstall", ".", ".."):
+        fail("Invalid application ID: use 1-64 lowercase letters, digits, dots, underscores or hyphens.")
+    return s
+
+def package_ext(p):
+    for ext in SUFFIXES:
+        if p.name.lower().endswith(ext): return ext
+    fail("Supported formats: "+", ".join(SUFFIXES))
+
+def archive_name(p):
+    return p.name[:-len(package_ext(p))]
+
+def guess_id(p):
+    s = archive_name(p).lower()
+    s = re.split(r"[-_]v?\d", s, 1)[0]
+    s = re.sub(r"[-_](linux|x86_64|amd64|aarch64|arm64|x64)([-_].*)?$", "", s)
+    return valid_id(re.sub(r"[^a-z0-9._-]+", "-", s).strip("-._")[:64])
+
+def clean_path(s):
+    if not s or s.startswith("/") or "\\" in s or any(ord(c)<32 or ord(c)==127 for c in s):
+        fail("Unsafe archive path: " + repr(s))
+    parts = s.split("/")
+    if ".." in parts: fail("Path traversal: " + repr(s))
+    return "/".join(x for x in parts if x not in ("", "."))
+
+def checked_link(name, target):
+    if not target or target.startswith("/") or "\\" in target or any(ord(c)<32 or ord(c)==127 for c in target):
+        fail("Unsafe symbolic link: " + name)
+    dest = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+    if dest in (".", "..") or dest.startswith("../"):
+        fail("Symbolic link escapes archive: " + name)
+    return dest
+
+def check_archive(path):
+    archive_name(path)
+    if not path.is_file(): fail("Archive not found: " + str(path))
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for data in iter(lambda:f.read(1024*1024), b""): h.update(data)
+    return h.hexdigest()
+
+def inspect_zip(path, out=None):
+    entries, candidates, icons = {}, [], []
+    total=0
+    with zipfile.ZipFile(path) as z:
+        if len(z.infolist())>MAX_FILES: fail("ZIP exceeds file count limit.")
+        for m in z.infolist():
+            n=clean_path(m.filename)
+            if not n: fail("Empty ZIP member.")
+            if len(n)>2048 or any(len(x.encode())>255 for x in n.split("/")):
+                fail("ZIP path is too long.")
+            mode=(m.external_attr >> 16) & 0xffff
+            kind=stat.S_IFMT(mode)
+            if kind not in (0,stat.S_IFREG,stat.S_IFDIR) or m.flag_bits & 1:
+                fail("ZIP contains a symbolic link, special or encrypted file: "+n)
+            typ="dir" if m.is_dir() else "file"
+            if n in entries: fail("Duplicate ZIP member: "+n)
+            entries[n]=typ
+            total+=m.file_size
+            if total>MAX_BYTES: fail("ZIP exceeds 8 GiB unpacked limit.")
+        for n in entries:
+            if any(entries.get(str(parent))=="file" for parent in PurePosixPath(n).parents):
+                fail("ZIP member traverses a regular file: "+n)
+        for m in z.infolist():
+            n=clean_path(m.filename)
+            if m.is_dir():
+                if out is not None: (out/n).mkdir(parents=True,exist_ok=True)
+                continue
+            with z.open(m) as f:
+                prefix=f.read(16)
+                base=posixpath.basename(n)
+                executable=(prefix.startswith(b"\x7fELF") or prefix.startswith(b"#!")) and not BAD_EXE.search(base)
+                if executable: candidates.append(n)
+                if ((base.lower().endswith(".png") and prefix.startswith(b"\x89PNG\r\n\x1a\n")) or base.lower().endswith(".svg")) and m.file_size<=16*1024**2:
+                    icons.append(n)
+                if out is not None:
+                    dest=out/n
+                    dest.parent.mkdir(parents=True,exist_ok=True)
+                    with dest.open("xb") as w:
+                        w.write(prefix)
+                        shutil.copyfileobj(f,w,1024*1024)
+                    dest.chmod(0o755 if executable or ((m.external_attr >> 16)&0o111) else 0o644)
+    return entries,candidates,icons,total
+
+def inspect_appimage(path,out=None):
+    with path.open("rb") as f: header=f.read(16)
+    if not header.startswith(b"\x7fELF") or header[8:11] not in (b"AI\x01",b"AI\x02"):
+        fail("Not a recognized type 1 or type 2 AppImage.")
+    size=path.stat().st_size
+    if size>MAX_BYTES: fail("AppImage exceeds 8 GiB.")
+    name="application.AppImage"
+    if out is not None:
+        shutil.copyfile(path,out/name)
+        (out/name).chmod(0o755)
+    return {name:"file"},[name],[],size
+
+def inspect_extract(path,out=None):
+    ext=package_ext(path)
+    if ext==".zip": return inspect_zip(path,out)
+    if ext==".appimage": return inspect_appimage(path,out)
+    if ext==".rpm": fail("RPM packages are handled by DNF.")
+    return inspect_tar(path,out)
+
+def inspect_tar(path, out=None):
+    entries, candidates, icons, links = {}, [], [], {}
+    total = 0
+    with tarfile.open(path, "r|*") as tf:
+        for m in tf:
+            if len(entries) >= MAX_FILES: fail("Archive exceeds file count limit.")
+            n = clean_path(m.name)
+            if not n:
+                if m.isdir(): continue
+                fail("Invalid empty archive member.")
+            if len(n)>2048 or any(len(p.encode())>255 for p in n.split("/")):
+                fail("Archive path is too long.")
+            kind = "dir" if m.isdir() else "file" if m.isfile() else "link" if m.issym() else "unsupported"
+            if kind == "unsupported" or getattr(m, "sparse", None):
+                fail("Unsupported archive member (hard link, sparse or special file): " + n)
+            if n in entries:
+                if kind == entries[n] == "dir": continue
+                fail("Duplicate archive member: " + n)
+            entries[n] = kind
+            if kind == "link":
+                links[n] = (m.linkname, checked_link(n, m.linkname))
+                continue
+            if kind == "dir":
+                continue
+            total += m.size
+            if m.size < 0 or total > MAX_BYTES: fail("Archive exceeds 8 GiB unpacked limit.")
+            f = tf.extractfile(m)
+            if f is None: fail("Cannot read archive member: " + n)
+            with f:
+                prefix = f.read(16)
+                base = posixpath.basename(n)
+                if m.mode & 0o111 and (prefix.startswith(b"\x7fELF") or prefix.startswith(b"#!")):
+                    if not BAD_EXE.search(base): candidates.append(n)
+                if (base.lower().endswith(".png") and prefix.startswith(b"\x89PNG\r\n\x1a\n")) or base.lower().endswith(".svg"):
+                    if m.size <= 16*1024**2: icons.append(n)
+                if out is not None:
+                    dest = out / n
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("xb") as w:
+                        w.write(prefix)
+                        shutil.copyfileobj(f,w,1024*1024)
+                    dest.chmod(0o755 if m.mode & 0o111 else 0o644)
+    # No writes ever follow an archive symlink: create links only after all regular files.
+    for n in entries:
+        for p in PurePosixPath(n).parents:
+            if str(p) != "." and entries.get(str(p)) in ("file","link"):
+                fail("Member traverses a non-directory: " + n)
+    for n,(target,dest) in links.items():
+        # Reject missing targets, chained links and targets reached through a link.
+        if dest not in entries or entries[dest] == "link" or any(entries.get(str(p)) == "link" for p in PurePosixPath(dest).parents):
+            fail("Symbolic link target is missing or indirect: " + n)
+        if entries[dest] == "dir" and (n.startswith(dest + "/") or n == dest):
+            fail("Recursive symbolic link: " + n)
+    if out is not None:
+        for n,k in sorted(entries.items(),key=lambda x:x[0].count("/")):
+            if k == "dir": (out/n).mkdir(parents=True,exist_ok=True)
+        for n,(_,dest) in links.items():
+            (out/n).parent.mkdir(parents=True,exist_ok=True)
+            # Write the validated canonical target, not the original traversal expression.
+            (out/n).symlink_to(posixpath.relpath(dest,posixpath.dirname(n) or "."))
+        for p in [out] + [q for q in out.rglob("*") if not q.is_symlink() and q.is_dir()]:
+            p.chmod(0o755)
+    return entries, candidates, icons, total
+
+def choose_exe(candidates, app, explicit):
+    if explicit:
+        n = clean_path(explicit)
+        if n not in candidates: fail("Executable not found or not an eligible executable: " + n)
+        return n
+    if not candidates: fail("No executable ELF or shell launcher found. Source archives require manual builds.")
+    def rank(n):
+        b = posixpath.basename(n).lower()
+        return (0 if b == app else 1 if b in (app+".sh",app+"-bin") else 2 if b.startswith(app) else 3, n.count("/"))
+    c = sorted(candidates,key=lambda n:(rank(n),n))
+    if len(c)==1 or rank(c[0])<rank(c[1]): return c[0]
+    fail("Multiple possible executables. Re-run with --exe PATH:\n  " + "\n  ".join(c[:50]))
+
+def choose_icon(icons, app, explicit):
+    if explicit == "none": return None
+    if explicit:
+        n = clean_path(explicit)
+        if n not in icons: fail("Icon not found or not eligible: " + n)
+        return n
+    if not icons: return None
+    def rank(n):
+        b=PurePosixPath(n).stem.lower()
+        return (0 if b==app else 1 if b in ("icon","app","logo") else 2, 0 if n.endswith(".png") else 1,n.count("/"),n)
+    return min(icons,key=rank)
+
+def atomic_text(path, content, mode=0o644):
+    fd,tmp=tempfile.mkstemp(prefix=".tarinstall-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w") as f:
+            f.write(content); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp,mode); os.replace(tmp,path)
+    finally:
+        if os.path.lexists(tmp): os.unlink(tmp)
+
+def atomic_link(path,target):
+    tmp=path.parent/(".tarinstall-"+secrets.token_hex(8))
+    try:
+        tmp.symlink_to(target); os.replace(tmp,path)
+    finally:
+        if tmp.is_symlink(): tmp.unlink()
+
+def app_dir(app): return APPS / valid_id(app)
+def command_path(app): return BIN/app
+def desktop_path(app): return DESKTOP/("tarinstall-"+app+".desktop")
+
+def current(app):
+    p=app_dir(app)/"current"
+    if not p.is_symlink(): fail("Not installed: "+app)
+    t=os.readlink(p)
+    if not t.startswith("releases/") or not REL_RE.fullmatch(t.split("/")[-1]): fail("Corrupt registry: "+app)
+    return t.split("/")[-1]
+
+def metadata(app,rev):
+    if not REL_RE.fullmatch(rev): fail("Invalid revision.")
+    p=app_dir(app)/"releases"/rev/"metadata.json"
+    if not p.is_file(): fail("Revision not found: "+rev)
+    return json.loads(p.read_text())
+
+def revisions(app):
+    p=app_dir(app)/"releases"
+    return sorted((x.name for x in p.iterdir() if x.is_dir() and REL_RE.fullmatch(x.name) and (x/"metadata.json").is_file()),reverse=True)
+
+def collision_check(app, installed):
+    c,d=command_path(app),desktop_path(app)
+    if not installed and shutil.which(app,path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"):
+        fail("Application ID would shadow an existing system command; choose another --id.")
+    if os.path.lexists(c) and (not installed or not c.is_symlink() or os.readlink(c)!=str(app_dir(app)/"current"/"launch")):
+        fail("Command already exists and is not managed by tarinstall: "+str(c))
+    if os.path.lexists(d):
+        if not installed or d.is_symlink() or not d.is_file() or not d.read_text().startswith("# Managed by tarinstall: "+app+"\n"):
+            fail("Desktop entry already exists and is not managed by tarinstall: "+str(d))
+
+def desktop_content(app, m):
+    icon=str(app_dir(app)/"current"/m["icon_file"]) if m["icon_file"] else "application-x-executable"
+    return ("# Managed by tarinstall: "+app+"\n[Desktop Entry]\nType=Application\nName="+m["name"]+
+            "\nExec="+str(command_path(app))+"\nIcon="+icon+"\nTerminal=false\nCategories=Utility;\nStartupNotify=true\n")
+
+def desktop_folder():
+    # XDG allows localized or relocated Desktop directories.
+    home=Path.home().resolve()
+    helper=Path("/usr/bin/xdg-user-dir")
+    if helper.is_file():
+        res=subprocess.run([str(helper),"DESKTOP"],capture_output=True,text=True,check=False)
+        if res.returncode!=0 or not res.stdout.strip(): fail("Could not resolve the XDG Desktop folder.")
+        folder=Path(res.stdout.strip())
+    else:
+        folder=home/"Desktop"
+    if not folder.is_absolute() or folder.resolve()==home or folder.resolve()==Path("/"):
+        fail("Desktop folder is disabled or invalid; no shortcut changed.")
+    return folder
+
+def user_shortcut(app, remove=False):
+    # This runs only in the unprivileged caller, never in the sudo commit.
+    if os.geteuid()==0:
+        fail("Run tarinstall as your normal desktop user to manage desktop shortcuts.")
+    folder=desktop_folder()
+    path=folder/("tarinstall-"+valid_id(app)+".desktop")
+    marker="# Managed by tarinstall: "+app+"\n"
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_file() or not path.read_text().startswith(marker):
+            fail("Desktop shortcut already exists and is not managed by tarinstall: "+str(path))
+    if remove:
+        if path.exists():
+            path.unlink()
+            print("Removed desktop shortcut: "+str(path))
+        return
+    m=metadata(app,current(app))
+    folder.mkdir(parents=True,exist_ok=True)
+    atomic_text(path,desktop_content(app,m),0o755)
+    print("Desktop shortcut: "+str(path))
+
+def sync_shortcut(app, uninstall=False):
+    try:
+        if uninstall:
+            user_shortcut(app,remove=True)
+        else:
+            m=metadata(app,current(app))
+            user_shortcut(app,remove=not m.get("shortcut",m["desktop"]))
+    except (Error,OSError,ValueError,KeyError) as e:
+        print("Warning: application operation succeeded, but desktop shortcut was not changed: "+str(e),file=sys.stderr)
+
+def activate(app, rev, installed):
+    root=app_dir(app); c=command_path(app); d=desktop_path(app)
+    collision_check(app,installed)
+    prev=current(app) if installed else None
+    old_desktop=d.read_text() if d.exists() else None
+    had_link=c.is_symlink()
+    m=metadata(app,rev)
+    try:
+        if not had_link: atomic_link(c,str(root/"current"/"launch"))
+        if m["desktop"]: atomic_text(d,desktop_content(app,m))
+        elif d.exists(): d.unlink()
+        atomic_link(root/"current","releases/"+rev)
+    except BaseException:
+        if prev: atomic_link(root/"current","releases/"+prev)
+        elif (root/"current").is_symlink(): (root/"current").unlink()
+        if old_desktop is not None: atomic_text(d,old_desktop)
+        elif d.exists(): d.unlink()
+        if not had_link and c.is_symlink(): c.unlink()
+        raise
+
+def ensure_root():
+    if os.geteuid()!=0: fail("System changes require sudo.")
+    for p in (BASE,APPS,BIN,DESKTOP):
+        p.mkdir(parents=True,exist_ok=True)
+        if p.is_symlink() or p.stat().st_uid!=0 or p.stat().st_mode & 0o022:
+            fail("Unsafe system directory: "+str(p))
+
+def copy_verified(path,dest,digest):
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+    fd=os.open(path,flags)
+    h=hashlib.sha256()
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size>MAX_BYTES: fail("Archive must be a regular file under 8 GiB.")
+        total=0
+        with dest.open("xb") as w:
+            for data in iter(lambda:f.read(1024*1024),b""):
+                total+=len(data)
+                if total>MAX_BYTES: fail("Archive exceeds 8 GiB.")
+                h.update(data); w.write(data)
+    if h.hexdigest()!=digest: fail("Archive changed since preview; nothing installed.")
+
+def install_commit(a):
+    app=a.app
+    root=app_dir(app)
+    installed=(root/"current").is_symlink()
+    if a.action=="install" and (installed or root.exists()): fail("Application already exists; use update or reinstall.")
+    if a.action!="install" and not installed: fail("Application not installed: "+app)
+    collision_check(app,installed)
+    rev=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")+"-"+secrets.token_hex(4)
+    root.mkdir(mode=0o755,exist_ok=True)
+    releases=root/"releases"; releases.mkdir(mode=0o755,exist_ok=True)
+    stage=Path(tempfile.mkdtemp(prefix=".stage-",dir=releases))
+    final=releases/rev
+    try:
+        archive=stage/("archive"+package_ext(Path(a.archive)))
+        copy_verified(Path(a.archive),archive,a.digest)
+        payload=stage/"payload"; payload.mkdir(mode=0o755)
+        _,exes,icons,_=inspect_extract(archive,payload)
+        exe=choose_exe(exes,app,a.exe)
+        icon=choose_icon(icons,app,a.icon)
+        archive.unlink()
+        icon_file=None
+        if icon:
+            icon_file="app-icon"+PurePosixPath(icon).suffix.lower()
+            shutil.copyfile(payload/icon,stage/icon_file)
+            (stage/icon_file).chmod(0o644)
+        launcher="#!/bin/bash\nexec "+shlex.quote(str(final/"payload"/exe))+" \"$@\"\n"
+        atomic_text(stage/"launch",launcher,0o755)
+        m={"id":app,"name":a.name,"revision":rev,"archive":Path(a.archive).name,"sha256":a.digest,"exe":exe,"icon":icon,"icon_file":icon_file,"desktop":not a.no_desktop,"shortcut":not a.no_shortcut}
+        atomic_text(stage/"metadata.json",json.dumps(m,indent=2)+"\n")
+        stage.chmod(0o755)
+        stage.rename(final)
+        activate(app,rev,installed)
+        print("Installed "+app+" revision "+rev)
+        print("Launch: "+str(command_path(app)))
+    except BaseException:
+        if final.exists() and not ((root/"current").is_symlink() and os.readlink(root/"current")=="releases/"+rev):
+            shutil.rmtree(final)
+        raise
+    finally:
+        if stage.exists(): shutil.rmtree(stage)
+        if not installed and not (root/"current").is_symlink():
+            if releases.exists() and not any(releases.iterdir()): releases.rmdir()
+            if root.exists() and not any(root.iterdir()): root.rmdir()
+
+def remove(app):
+    root=app_dir(app); current(app); collision_check(app,True)
+    # Move registry out of the live namespace first; restore on ordinary errors.
+    tomb=BASE/(".removed-"+app+"-"+secrets.token_hex(4))
+    d=desktop_path(app); c=command_path(app)
+    old=d.read_text() if d.exists() else None
+    had=c.is_symlink()
+    root.rename(tomb)
+    try:
+        if had: c.unlink()
+        if d.exists(): d.unlink()
+    except BaseException:
+        tomb.rename(root)
+        if had and not c.is_symlink(): atomic_link(c,str(root/"current"/"launch"))
+        if old is not None: atomic_text(d,old)
+        raise
+    shutil.rmtree(tomb)
+    print("Removed "+app+" and all stored revisions. User configuration was not touched.")
+
+def confirm():
+    try:
+        with open("/dev/tty","r") as tty, open("/dev/tty","w") as prompt:
+            prompt.write("Continue with system-wide changes? [y/N] "); prompt.flush()
+            return tty.readline().strip().lower() in ("y","yes")
+    except OSError: fail("Interactive terminal required for confirmation.")
+
+def check_name(name):
+    if not name or len(name)>120 or any(ord(c)<32 or ord(c)==127 for c in name) or "\\" in name:
+        fail("Invalid display name.")
+    return name
+
+def rpm_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]{0,199}",name):
+        fail("Invalid RPM package name.")
+    return name
+
+def rpm_run(args):
+    binary=Path("/usr/bin/rpm")
+    if not binary.is_file(): fail("RPM is not available on this system.")
+    r=subprocess.run([str(binary)]+args,capture_output=True,text=True)
+    if r.returncode!=0: fail("RPM query failed: "+r.stderr.strip())
+    return r.stdout.strip()
+
+def rpm_info(path):
+    return rpm_name(rpm_run(["-qp","--queryformat","%{NAME}",str(path)]))
+
+def native_commit(a):
+    ensure_root()
+    dnf=Path("/usr/bin/dnf")
+    if not dnf.is_file(): fail("DNF is not available on this system.")
+    name=rpm_name(a.app)
+    if a.action=="rpm-remove":
+        return subprocess.run([str(dnf),"remove",name]).returncode
+    with tempfile.TemporaryDirectory(prefix=".rpm-",dir=BASE) as tmp:
+        archive=Path(tmp)/"package.rpm"
+        copy_verified(Path(a.archive),archive,a.digest)
+        if rpm_info(archive)!=name: fail("RPM package name changed since preview.")
+        # DNF retains dependency, signature and transaction policy, including its own confirmation.
+        return subprocess.run([str(dnf),"install",str(archive)]).returncode
+
+def rpm_shortcut(name,remove=False):
+    if os.geteuid()==0: return
+    folder=desktop_folder()
+    path=folder/("tarinstall-rpm-"+rpm_name(name)+".desktop")
+    marker="# Managed by tarinstall RPM: "+name+"\n"
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_file() or not path.read_text().startswith(marker):
+            fail("Unmanaged desktop shortcut already exists: "+str(path))
+    if remove:
+        if path.exists(): path.unlink()
+        return
+    paths=[Path(x) for x in rpm_run(["-ql",name]).splitlines() if x.startswith("/usr/share/applications/") and x.endswith(".desktop")]
+    paths=[x for x in paths if x.is_file() and not x.is_symlink()]
+    if len(paths)!=1:
+        print("RPM shortcut skipped: package has "+str(len(paths))+" application launchers. Use the KDE application menu.")
+        return
+    source=paths[0].read_text()
+    if not source or "[Desktop Entry]" not in source: fail("Invalid RPM desktop entry.")
+    folder.mkdir(parents=True,exist_ok=True)
+    atomic_text(path,marker+source,0o755)
+    print("Desktop shortcut: "+str(path))
+
+def elevate(a,internal):
+    if os.geteuid()!=0:
+        if not SELF.is_file() or SELF.is_symlink() or SELF.stat().st_uid!=0 or SELF.stat().st_mode & 0o022:
+            fail("Install a root-owned copy of tarinstall to "+str(SELF)+" first.")
+        cmd=["/usr/bin/sudo","--",str(SELF),internal,json.dumps(vars(a))]
+    else:
+        cmd=[str(SELF),internal,json.dumps(vars(a))]
+    return subprocess.run(cmd,check=False).returncode
+
+def rpm_action(a):
+    if a.action=="rpm-remove":
+        a.app=rpm_name(a.app)
+        print("Remove native RPM package "+a.app+" using DNF.")
+    else:
+        p=Path(a.archive).expanduser().resolve()
+        check_archive(p)
+        if p.stat().st_size>MAX_BYTES: fail("RPM exceeds 8 GiB.")
+        a.archive=str(p)
+        name=rpm_info(p)
+        if a.app and a.app!=name: fail("RPM name is "+name+"; use the package name, not a custom ID.")
+        if a.action=="reinstall": fail("Use sudo dnf reinstall "+name+" for repository-managed RPM reinstallation.")
+        if a.exe or a.icon or a.name or a.no_desktop is not None:
+            fail("RPM launchers are provided by the package; custom executable, icon, name and menu flags are not supported.")
+        a.app=name
+        a.digest=sha_file(p)
+        print("Native RPM: "+name+"\nArchive: "+str(p)+"\nSHA-256: "+a.digest)
+        print("DNF may execute package scriptlets with root privileges. Install only trusted RPMs.")
+        print("RPM packages are managed by DNF, not the tarinstall version registry.")
+    sys.stdout.flush()
+    if not confirm(): print("Cancelled."); return
+    code=elevate(a,"--native-commit")
+    if code==0:
+        try:
+            if a.action=="rpm-remove" or a.no_shortcut: rpm_shortcut(a.app,remove=True)
+            else: rpm_shortcut(a.app)
+        except (Error,OSError,ValueError) as e:
+            print("Warning: RPM operation succeeded; desktop shortcut unchanged: "+str(e),file=sys.stderr)
+    sys.exit(code)
+
+def parse():
+    p=argparse.ArgumentParser(prog="tarinstall",description="Install trusted TAR, ZIP, AppImage and native RPM packages.")
+    p.add_argument("--version",action="version",version=VERSION)
+    s=p.add_subparsers(dest="action",required=True)
+    def opts(q):
+        q.add_argument("--name",help="Desktop display name")
+        q.add_argument("--exe",help="Exact archive-relative executable path")
+        q.add_argument("--icon",help="Exact archive-relative PNG/SVG path, or none")
+        group=q.add_mutually_exclusive_group()
+        group.add_argument("--no-desktop",dest="no_desktop",action="store_true",default=None,help="Do not create KDE launcher")
+        group.add_argument("--desktop",dest="no_desktop",action="store_false",help="Create KDE application menu entry")
+        shortcuts=q.add_mutually_exclusive_group()
+        shortcuts.add_argument("--no-shortcut",dest="no_shortcut",action="store_true",default=None,help="Do not create a shortcut on your desktop")
+        shortcuts.add_argument("--shortcut",dest="no_shortcut",action="store_false",help="Create an icon on your desktop")
+    q=s.add_parser("install"); q.add_argument("archive"); q.add_argument("--id",dest="app"); opts(q)
+    for v in ("update","reinstall"):
+        q=s.add_parser(v); q.add_argument("app"); q.add_argument("archive"); opts(q)
+    q=s.add_parser("inspect"); q.add_argument("archive")
+    s.add_parser("list",help="List portable applications managed by tarinstall")
+    q=s.add_parser("rpm-remove",help="Remove native RPM packages through DNF"); q.add_argument("app")
+    q=s.add_parser("shortcut",help="Create or remove a desktop shortcut for an installed app"); q.add_argument("app"); q.add_argument("--remove",action="store_true")
+    q=s.add_parser("history"); q.add_argument("app")
+    q=s.add_parser("rollback"); q.add_argument("app"); q.add_argument("revision",nargs="?")
+    q=s.add_parser("uninstall"); q.add_argument("app")
+    return p.parse_args()
+
+def main():
+    if len(sys.argv)>1 and sys.argv[1]=="--native-commit":
+        if len(sys.argv)!=3: fail("Invalid internal arguments.")
+        a=argparse.Namespace(**json.loads(sys.argv[2]))
+        if a.action not in ("install","update","rpm-remove"): fail("Invalid native action.")
+        sys.exit(native_commit(a))
+    # Internal commit runs only after a user-facing preview and confirmation.
+    if len(sys.argv)>1 and sys.argv[1]=="--internal-commit":
+        if len(sys.argv)!=3: fail("Invalid internal arguments.")
+        a=argparse.Namespace(**json.loads(sys.argv[2]))
+        valid_id(a.app); ensure_root()
+        with (BASE/"lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            if a.action in ("install","update","reinstall"): check_name(a.name); install_commit(a)
+            elif a.action=="rollback":
+                current(a.app)
+                activate(a.app,a.revision,True)
+                print("Rolled back "+a.app+" to "+a.revision)
+            elif a.action=="uninstall": remove(a.app)
+            else: fail("Invalid internal action.")
+        return
+    a=parse()
+    if a.action=="rpm-remove" or (a.action in ("install","update","reinstall") and package_ext(Path(a.archive))==".rpm"):
+        rpm_action(a); return
+    if a.action=="list":
+        if not APPS.exists(): print("No installed applications."); return
+        count=0
+        for p in sorted(APPS.iterdir()):
+            if not ID_RE.fullmatch(p.name) or not (p/"current").is_symlink(): continue
+            m=metadata(p.name,current(p.name)); print(p.name+"\t"+m["name"]+"\t"+m["revision"]); count+=1
+        if not count: print("No installed applications.")
+        return
+    if a.action=="shortcut":
+        valid_id(a.app)
+        if not a.remove: current(a.app)
+        user_shortcut(a.app,remove=a.remove)
+        return
+    if a.action=="history":
+        app=valid_id(a.app); active=current(app)
+        for r in revisions(app): print(("* " if r==active else "  ")+r+"  "+metadata(app,r)["archive"])
+        return
+    if a.action=="inspect":
+        p=Path(a.archive).expanduser().absolute(); check_archive(p)
+        if package_ext(p)==".rpm":
+            print("Native RPM: "+rpm_info(p)); print(rpm_run(["-qpi",str(p)])); return
+        e,x,i,t=inspect_extract(p)
+        print("Members: "+str(len(e))+"; unpacked bytes: "+str(t))
+        print("Executables:\n  "+"\n  ".join(x or ["(none)"]))
+        print("Icons:\n  "+"\n  ".join(i or ["(none)"]))
+        return
+    if a.action in ("install","update","reinstall"):
+        p=Path(a.archive).expanduser().resolve(); check_archive(p)
+        if p.stat().st_size>MAX_BYTES: fail("Archive exceeds 8 GiB.")
+        a.app=valid_id(a.app or guess_id(p)); a.archive=str(p)
+        old=None
+        if a.action!="install": old=metadata(a.app,current(a.app))
+        elif app_dir(a.app).exists(): fail("App already installed; use update or reinstall.")
+        a.name=check_name(a.name or (old["name"] if old else a.app))
+        if a.no_shortcut is None:
+            a.no_shortcut=True if a.no_desktop is True else not old.get("shortcut",old["desktop"]) if old else False
+        if a.no_desktop is None: a.no_desktop=not old["desktop"] if old else False
+        a.digest=sha_file(p)
+        entries,exes,icons,total=inspect_extract(p)
+        previous_exe=old["exe"] if old and old["exe"] in exes else None
+        a.exe=choose_exe(exes,a.app,a.exe or previous_exe)
+        previous_icon=(old["icon"] or "none") if old and (not old["icon"] or old["icon"] in icons) else None
+        a.icon=choose_icon(icons,a.app,a.icon or previous_icon) or "none"
+        print(a.action.capitalize()+": "+a.name+" ("+a.app+")")
+        print("Archive: "+str(p)+"\nSHA-256: "+a.digest+"\nExecutable: "+a.exe+"\nIcon: "+a.icon+
+              "\nInstall location: "+str(app_dir(a.app))+"\nCommand: "+str(command_path(a.app))+
+              "\nKDE launcher: "+("no" if a.no_desktop else "yes")+"\nDesktop shortcut: "+("no" if a.no_shortcut else "yes")+"\nUnpacked size: "+str(round(total/1024**2,1))+" MiB")
+        print("Only install archives from trusted publishers. No installer scripts will be run.")
+    elif a.action=="rollback":
+        a.app=valid_id(a.app); active=current(a.app)
+        older=[r for r in revisions(a.app) if r<active]
+        if not a.revision:
+            if not older: fail("No older revision available. Use history and specify a revision to switch explicitly.")
+            a.revision=older[0]
+        if a.revision==active: fail("That revision is already active.")
+        metadata(a.app,a.revision)
+        print("Switch "+a.app+" from "+active+" to "+a.revision)
+    elif a.action=="uninstall":
+        a.app=valid_id(a.app); current(a.app)
+        print("Remove "+a.app+", its command, application launcher and ALL retained revisions.")
+    sys.stdout.flush()
+    if not confirm(): print("Cancelled."); return
+    if os.geteuid()!=0:
+        if not SELF.is_file() or SELF.is_symlink() or SELF.stat().st_uid!=0 or SELF.stat().st_mode & 0o022:
+            fail("Install a root-owned copy of tarinstall to "+str(SELF)+" first (see setup instructions).")
+        cmd=["/usr/bin/sudo","--",str(SELF),"--internal-commit",json.dumps(vars(a))]
+    else:
+        cmd=[str(SELF),"--internal-commit",json.dumps(vars(a))]
+    result=subprocess.run(cmd,check=False)
+    if result.returncode==0:
+        sync_shortcut(a.app,uninstall=a.action=="uninstall")
+    sys.exit(result.returncode)
+
+try:
+    os.umask(0o022)
+    main()
+except (Error,OSError,tarfile.TarError,zipfile.BadZipFile,NotImplementedError,RuntimeError,ValueError,EOFError,KeyError) as e:
+    print("tarinstall: "+str(e),file=sys.stderr); sys.exit(1)
+except KeyboardInterrupt:
+    print("\ntarinstall: Interrupted.",file=sys.stderr); sys.exit(130)
+' "$@"
