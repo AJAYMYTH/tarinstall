@@ -1,12 +1,12 @@
 #!/bin/bash
-# tarinstall 1.2.1 - Fedora/KDE multi-format installer.
+# tarinstall 1.2.2 - Fedora/KDE multi-format installer.
 # Bash entry point; Python standard library handles structured archive and registry data.
 set -euo pipefail
 exec /usr/bin/python3 -I -c '
 import argparse, datetime, fcntl, hashlib, json, os, posixpath, re, secrets, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 BASE = Path("/opt/tarinstall")
 APPS = BASE / "apps"
 BIN = Path("/usr/local/bin")

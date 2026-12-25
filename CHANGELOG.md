@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2
+
+- Add the native Rust desktop GUI for installing, inspecting, and managing packages on Fedora KDE.
+- Build and attach the Linux x86-64 GUI binary and its checksum to tagged GitHub releases.
+
 ## 1.2.1
 
 - Prepare the initial public repository documentation and isolated test suite.
